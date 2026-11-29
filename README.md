@@ -62,9 +62,9 @@ Do not concurrently mutate the task directory from another process. Filesystem c
 
 `receipt.json` is stored outside the task directory along with a process lock and local SDK state. It contains requested/observed model identity, agent/run IDs, input fingerprint, usage (or `null` when unavailable), artifact hashes, and lifecycle status. It deliberately omits prompt contents, credentials, and raw provider exceptions.
 
-`artifacts_ready` means files were collected; **it does not mean checks passed**. Ringer owns the final verdict.
+`artifacts_ready` means files were collected with a **verified write** for this attempt; **it does not mean checks passed**. Ringer owns the final verdict. Local mode records `verifiedOutputs` only when expectFiles are created or changed during the run's wait window. Cloud mode records them when the adapter downloads into the task directory via `writeSafe`. Collecting refuses outputs whose on-disk digest does not match `verifiedOutputs` (`UNPROVEN_OUTPUT`), so a no-write worker cannot attribute a preexisting or tampered task-directory file to this attempt. Same-state recovery of an already-verified digest remains allowed.
 
-A new dispatch requires all declared output paths to be absent; existing files are never accepted as newly produced output. Use a fresh task directory. This check does not apply to recovery of an existing receipt.
+A new dispatch requires all declared output paths to be absent; existing files are never accepted as newly produced output. Use a fresh task directory. Recovery of an existing receipt still requires the verified-write proof above.
 
 Repeat the identical invocation with the same state directory to resume a known run or retry artifact retrieval. A changed request is rejected without altering the original receipt. Ambiguous submissions are reconciled by agent/run lookup and are never blindly resubmitted. If reconciliation cannot find exactly one run, stop and inspect the provider. Failed or cancelled attempts require operator review and a new attempt identity; do not delete state to disguise a retry.
 

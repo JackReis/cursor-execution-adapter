@@ -57,6 +57,10 @@ export interface State {
   createdAt: string;
   updatedAt: string;
   artifacts?: { path: string; sha256: string; bytes: number }[];
+  /** sha256 of expectFiles proven written during this attempt (local wait-window or cloud download). */
+  verifiedOutputs?: Record<string, string>;
+  /** Frozen local snapshot before the first wait; used to prove outputs appeared after attempt start. */
+  attemptBaseline?: Record<string, string | null>;
   resolvedModel?: string;
   requestedModelParams?: { id: string; value: string }[];
   resolvedModelParams?: { id: string; value: string }[];
@@ -237,6 +241,22 @@ export async function writeSafe(root: string, file: string, data: Buffer) {
   } finally {
     await fs.unlink(temp).catch(() => {});
   }
+}
+/** Snapshot expectFiles as null (absent/unreadable) or sha256. Used for wait-window write proof. */
+export async function snapshotExpectFiles(
+  root: string,
+  files: string[],
+): Promise<Record<string, string | null>> {
+  const out: Record<string, string | null> = {};
+  for (const file of files) {
+    try {
+      const b = await readSafe(root, file, 16 * 1024 * 1024);
+      out[file] = b.length ? hash(b) : null;
+    } catch {
+      out[file] = null;
+    }
+  }
+  return out;
 }
 async function save(dir: string, state: State) {
   state.updatedAt = new Date().toISOString();
@@ -473,6 +493,15 @@ export async function execute(raw: Options, driver: Driver): Promise<State> {
       if (o.signal?.aborted) abortHandler();
       else o.signal?.addEventListener("abort", abortHandler, { once: true });
     });
+    // Prove local outputs were created/changed for this attempt, not preexisting.
+    const preWait =
+      o.mode === "local"
+        ? await snapshotExpectFiles(taskDir, request.expectFiles)
+        : undefined;
+    if (o.mode === "local" && preWait && !state.attemptBaseline) {
+      state.attemptBaseline = preWait;
+      await save(stateDir, state);
+    }
     let result: Result;
     try {
       result = await bounded(
@@ -524,6 +553,32 @@ export async function execute(raw: Options, driver: Driver): Promise<State> {
       }
       if (!reported.length) state.modelParamsVerification = "unknown";
     }
+    if (o.mode === "local" && preWait && state.attemptBaseline) {
+      const postWait = await snapshotExpectFiles(taskDir, request.expectFiles);
+      const verified = { ...(state.verifiedOutputs ?? {}) };
+      let sawWrite = false;
+      for (const file of request.expectFiles) {
+        const after = postWait[file];
+        if (!after) continue;
+        const changedThisWait = after !== preWait[file];
+        const appearedThisAttempt = after !== state.attemptBaseline[file];
+        if (!appearedThisAttempt && !changedThisWait) continue;
+        if (
+          verified[file] &&
+          verified[file] !== after &&
+          !changedThisWait
+        )
+          fail("UNPROVEN_OUTPUT");
+        if (verified[file] !== after) {
+          verified[file] = after;
+          sawWrite = true;
+        }
+      }
+      if (sawWrite) {
+        state.verifiedOutputs = verified;
+        await save(stateDir, state);
+      }
+    }
     state.status = "collecting";
     await save(stateDir, state);
     if (o.mode === "cloud") {
@@ -532,6 +587,7 @@ export async function execute(raw: Options, driver: Driver): Promise<State> {
         30_000,
         "ARTIFACT_LIST_TIMEOUT",
       );
+      const verified = { ...(state.verifiedOutputs ?? {}) };
       for (const file of request.expectFiles) {
         const remote = "artifacts/" + file;
         const matches = artifacts.filter((a) => a.path === remote);
@@ -549,13 +605,20 @@ export async function execute(raw: Options, driver: Driver): Promise<State> {
         );
         if (b.length !== matches[0].sizeBytes) fail("ARTIFACT_SIZE_MISMATCH");
         await writeSafe(taskDir, file, b);
+        verified[file] = hash(b);
       }
+      state.verifiedOutputs = verified;
+      await save(stateDir, state);
     }
     state.artifacts = [];
     for (const file of request.expectFiles) {
+      const proven = state.verifiedOutputs?.[file];
+      if (!proven) fail("UNPROVEN_OUTPUT");
       const b = await readSafe(taskDir, file, 16 * 1024 * 1024);
       if (!b.length) fail("EMPTY_ARTIFACT");
-      state.artifacts.push({ path: file, sha256: hash(b), bytes: b.length });
+      const digest = hash(b);
+      if (proven !== digest) fail("UNPROVEN_OUTPUT");
+      state.artifacts.push({ path: file, sha256: digest, bytes: b.length });
     }
     state.status = "artifacts_ready";
     await save(stateDir, state);
