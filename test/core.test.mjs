@@ -36,7 +36,12 @@ async function fixture(t, mode = "local") {
   const result = { status: "finished", model: { id: "test-model" } };
   const run = {
     id: "run-1",
-    wait: async () => result,
+    // Real local workers write during wait (while the agent runs), not at send.
+    wait: async () => {
+      if (mode === "local")
+        await writeFile(path.join(taskDir, "result.json"), '{"ok":true}');
+      return result;
+    },
     cancel: async () => {
       cancelled++;
     },
@@ -45,8 +50,6 @@ async function fixture(t, mode = "local") {
     id: "agent-test",
     send: async () => {
       sent++;
-      if (mode === "local")
-        await writeFile(path.join(taskDir, "result.json"), '{"ok":true}');
       return run;
     },
     artifacts: async () => [{ path: "artifacts/result.json", sizeBytes: 11 }],
@@ -391,6 +394,38 @@ test("new dispatch refuses pre-existing outputs without changing them", async (t
       "old result",
     );
   }
+});
+test("local no-write worker cannot claim preexisting taskDir output as artifacts_ready", async (t) => {
+  // Fresh state + preexisting file is already OUTPUT_ALREADY_EXISTS.
+  // Remaining gap: resume/collect without a wait-window write, with stale bytes
+  // replacing a previously verified output on the same receipt.
+  const f = await fixture(t);
+  await execute(f.o, f.driver);
+  const receiptPath = path.join(f.o.stateDir, "receipt.json");
+  const receipt = JSON.parse(await readFile(receiptPath, "utf8"));
+  receipt.status = "running";
+  await writeFile(path.join(f.o.taskDir, "result.json"), "STALE_FROM_ELSEWHERE");
+  await writeFile(receiptPath, JSON.stringify(receipt));
+  f.run.wait = async () => f.result; // no write on resume
+  await assert.rejects(execute(f.o, f.driver), /UNPROVEN_OUTPUT/);
+  // Worker finishes with no write and no prior verifiedOutputs.
+  const fresh = await fixture(t);
+  fresh.run.wait = async () => fresh.result;
+  await assert.rejects(execute(fresh.o, fresh.driver), /UNPROVEN_OUTPUT/);
+});
+test("local same-state recovery keeps artifacts_ready after a verified write", async (t) => {
+  const f = await fixture(t);
+  const ready = await execute(f.o, f.driver);
+  assert.equal(ready.status, "artifacts_ready");
+  const receiptPath = path.join(f.o.stateDir, "receipt.json");
+  const receipt = JSON.parse(await readFile(receiptPath, "utf8"));
+  receipt.status = "running";
+  await writeFile(receiptPath, JSON.stringify(receipt));
+  f.run.wait = async () => f.result; // finished run; outputs already verified
+  const again = await execute(f.o, f.driver);
+  assert.equal(again.status, "artifacts_ready");
+  assert.equal(again.artifacts[0].sha256, ready.artifacts[0].sha256);
+  assert.equal(f.counts().sent, 1);
 });
 test("contradictory reported model parameters fail and block retry", async (t) => {
   const f = await fixture(t);
